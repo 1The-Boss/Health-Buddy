@@ -41,10 +41,9 @@ def duckduckgo_medical_fallback(
     if max_results < 1 or timeout_seconds < 1:
         raise ValueError("max_results and timeout_seconds must be positive")
 
-    try:
-        client = DDGS(timeout=timeout_seconds)
-
-        for tier_name, domains in SEARCH_DOMAIN_TIERS:
+    client = DDGS(timeout=timeout_seconds)
+    for tier_name, domains in SEARCH_DOMAIN_TIERS:
+        try:
             site_filter = " OR ".join(f"site:{domain}" for domain in domains)
             search_query = f"{query.strip()} ({site_filter})"
             hits = client.text(
@@ -73,9 +72,11 @@ def duckduckgo_medical_fallback(
 
             if validated:
                 return validated
-
-    except Exception:
-        logger.exception("DuckDuckGo medical fallback failed")
+        except Exception as exc:
+            if "no results found" in str(exc).casefold():
+                logger.info("DuckDuckGo returned no results for %s tier", tier_name)
+            else:
+                logger.warning("DuckDuckGo %s tier failed: %s", tier_name, exc)
 
     return []
 

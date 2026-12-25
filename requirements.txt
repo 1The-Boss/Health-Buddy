@@ -1,12 +1,12 @@
 groq
 streamlit
 python-dotenv
-langchain-core
+langchain-core==1.9.6
 tqdm
 sentence-transformers
 chromadb
 ddgs
 requests
 torch
-langchain-groq
-langgraph
+langchain-groq==1.2.1
+langgraph==1.2.2

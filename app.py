@@ -68,18 +68,28 @@ st.markdown("""
 div.stButton > button { border-radius:20px; padding:8px 18px; background:#1c1f26; color:#e5e7eb;
     border:1px solid rgba(255,255,255,0.1); font-size:14px; font-family:'Times New Roman',Times,serif; }
 div.stButton > button:hover { border-color:rgba(139,92,246,0.6); background:#23262f; }
-/* Keep the empty-chat landing view within the viewport. */
-.stApp:has(.home-page) [data-testid='stAppViewContainer'] { height:100dvh; overflow:hidden; }
-.stApp:has(.home-page) [data-testid='stMain'] { overflow:hidden; }
-.home-page { height:calc(100dvh - 2rem); overflow:hidden; }
+.home-page-marker { height:0; }
+.stApp:has(.home-page-marker) [data-testid='stMainBlockContainer'] {
+    padding-top:1rem;
+    padding-bottom:1rem;
+}
+.stApp:has(.home-page-marker) [data-testid='stMain'] .stVerticalBlock { gap:0.65rem; }
+.stApp:has(.home-page-marker) .centered-header { margin-top:0.25rem; margin-bottom:0; }
+.stApp:has(.home-page-marker) .centered-header h1 { font-size:clamp(2.1rem, 5vh, 3.2rem); }
+.stApp:has(.home-page-marker) .centered-header img { height:clamp(44px, 8vh, 65px); width:clamp(44px, 8vh, 65px); }
+.stApp:has(.home-page-marker) [data-testid='stButton'] button { padding:6px 12px; }
+@media (max-height:700px) {
+    .stApp:has(.home-page-marker) [data-testid='stMainBlockContainer'] { padding-top:0.5rem; padding-bottom:0.5rem; }
+    .stApp:has(.home-page-marker) [data-testid='stMain'] .stVerticalBlock { gap:0.35rem; }
+}
 </style>
 """, unsafe_allow_html=True)
 
 is_home = len(st.session_state.messages) == 0
 if is_home:
+    st.markdown("<div class='home-page-marker'></div>", unsafe_allow_html=True)
     if st.session_state.pop("deletion_confirmed", False):
         st.success("Your chats and facts were deleted.")
-    st.markdown("<div class='home-page'></div>", unsafe_allow_html=True)
 
 # ---------- HEADER ----------
 quick_prompt = None
