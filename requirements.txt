@@ -1,3 +1,10 @@
 groq
 streamlit
 python-dotenv
+langchain-core
+tqdm
+sentence-transformers
+chromadb
+ddgs
+requests
+torch
