@@ -56,6 +56,7 @@ if st.sidebar.button("🗑️ Delete my data"):
     st.session_state.edit_idx = None
     commit()
     clear_facts(uid)
+    st.session_state.deletion_confirmed = True
     st.rerun()
 
 # ---------- CSS ----------
@@ -76,6 +77,8 @@ div.stButton > button:hover { border-color:rgba(139,92,246,0.6); background:#232
 
 is_home = len(st.session_state.messages) == 0
 if is_home:
+    if st.session_state.pop("deletion_confirmed", False):
+        st.success("Your chats and facts were deleted.")
     st.markdown("<div class='home-page'></div>", unsafe_allow_html=True)
 
 # ---------- HEADER ----------

@@ -8,3 +8,5 @@ chromadb
 ddgs
 requests
 torch
+langchain-groq
+langgraph
