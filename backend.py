@@ -8,20 +8,30 @@ Flow:
        -> build_context -> generate (JSON answer) -> verify -> (retry | render)
        -> render -> remember (JSON facts) -> END
 
+Every LLM step returns JSON, parsed by langchain's JsonOutputParser and then
+validated with a Pydantic model. Python code, not the model, enforces citations,
+the "no source" policy, and the final formatting.
 """
 from __future__ import annotations
 
+import functools
 import logging
+import operator
 import os
 import re
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
-from typing import Iterator, Literal, TypedDict, get_args
+from typing import Annotated, Iterator, Literal, TypedDict, get_args
 
 from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage
 from langchain_core.exceptions import OutputParserException
 from langchain_core.output_parsers import JsonOutputParser
+from langchain_core.utils.json import parse_partial_json
 from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langgraph.config import get_stream_writer
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field, model_validator
 
@@ -41,6 +51,7 @@ logger = logging.getLogger(__name__)
 FAST_MODEL = os.getenv("GROQ_FAST_MODEL", "qwen/qwen3.8-27b")
 MAIN_MODEL = os.getenv("GROQ_MAIN_MODEL", "qwen/qwen3.8-27b")
 MAX_ATTEMPTS = 2
+BACKGROUND_FACTS = True   # save facts after the reply is returned (set False in tests)
 DEBUG = os.getenv("HEALTH_DEBUG") == "1"   # set HEALTH_DEBUG=1 to show the real error in the chat
 
 # --------------------------------------------------------------------------
@@ -241,23 +252,66 @@ def keywords(q: str) -> str:
     return " ".join(w for w in words if w not in STOP and len(w) > 2)[:80]
 
 
+def _lookup(term: str) -> list:
+    def run(fn):
+        try:
+            return fn(term)
+        except Exception:  # missing NCBI key, rate limit, network
+            logger.exception("%s failed", fn.__name__)
+            return []
+
+    with ThreadPoolExecutor(max_workers=2) as pool:       # MedlinePlus and PubMed at the same time
+        results = list(pool.map(run, (medlineplus, pubmed)))
+    return [r for rs in results for r in rs if r.get("text", "").strip()]
+
+
 def ncbi_search(query: str):
     """Adapter: MedlinePlus + PubMed -> list of {title, url, text}."""
     term = keywords(query)
     if not term:
         return []
-    out = []
-    for fn in (medlineplus, pubmed):
-        try:
-            out += fn(term)
-        except Exception:  # missing NCBI key, rate limit, network
-            logger.exception("%s failed", fn.__name__)
-    return [r for r in out if r.get("text", "").strip()]
+    found = _lookup(term)
+    if not found and " " in term:                          # phrase too specific: try the strongest single words
+        for word in sorted(term.split(), key=len, reverse=True)[:2]:
+            found = _lookup(word)
+            if found:
+                break
+    return found
 
 
 # --------------------------------------------------------------------------
 # Graph state and nodes
 # --------------------------------------------------------------------------
+
+
+STATUS = {
+    "understand": "Understanding your question…",
+    "retrieve_local": "Searching my knowledge base…",
+    "retrieve_external": "Checking MedlinePlus and PubMed…",
+    "generate": "Writing the answer…",
+    "verify": "Checking the sources…",
+}
+
+
+def _emit(event: dict):
+    try:
+        get_stream_writer()(event)
+    except Exception:          # not running under stream(); nothing to emit to
+        pass
+
+
+def timed(fn):
+    """Record how long each graph node takes (shown in the chat when HEALTH_DEBUG=1) and announce progress."""
+    @functools.wraps(fn)
+    def wrapper(state):
+        if fn.__name__ in STATUS:
+            _emit({"type": "status", "text": STATUS[fn.__name__]})
+        start = time.perf_counter()
+        update = fn(state) or {}
+        took = round(time.perf_counter() - start, 2)
+        logger.info("node %-17s %.2fs", fn.__name__, took)
+        return {**update, "timings": {fn.__name__: took}}
+    return wrapper
 
 
 class State(TypedDict, total=False):
@@ -276,6 +330,7 @@ class State(TypedDict, total=False):
     attempts: int
     reply: str
     error: str
+    timings: Annotated[dict, operator.or_]
 
 
 def _transcript(history: list) -> str:
@@ -283,6 +338,7 @@ def _transcript(history: list) -> str:
     return "\n".join(f"{t['role']}: {t['content']}" for t in turns) or "(none)"
 
 
+@timed
 def gate(state: State):
     question = state["history"][-1]["content"]
     if emergency_check(question):
@@ -291,6 +347,7 @@ def gate(state: State):
     return {"question": question, "attempts": 0}
 
 
+@timed
 def understand(state: State):
     question = state["question"]
     fallback = Route(
@@ -310,11 +367,13 @@ def understand(state: State):
     return update
 
 
+@timed
 def retrieve_local(state: State):
     records = retrieve(state["route"]["standalone_query"])
     return {"records": records, "origin": "local" if records else "none"}
 
 
+@timed
 def retrieve_external(state: State):
     query = state["route"]["standalone_query"]
     res = retrieve_with_fallback(query, ncbi_search)
@@ -332,6 +391,7 @@ def retrieve_external(state: State):
     return {"records": records, "origin": origin}
 
 
+@timed
 def build_context(state: State):
     records = state.get("records") or []
     origin = state.get("origin", "none")
@@ -359,6 +419,7 @@ def build_context(state: State):
     return {"context": context[:CONTEXT_MAX_CHARS], "references": references}
 
 
+@timed
 def generate(state: State):
     user_turn = template1.format(
         question=state["question"],
@@ -373,10 +434,22 @@ def generate(state: State):
     ]
     attempts = state.get("attempts", 0) + 1
     error = ""
+    route = state["route"]
+    # Live preview only for replies the policy gate can never decline (wellness, small talk, off-topic),
+    # and only on the first attempt. The verified final reply always replaces the preview.
+    live = attempts == 1 and (route["intent"] != "health_question" or route["topic"] == "wellness")
     try:
         c = chains()
-        message = c.answer_llm.invoke({"system": SYSTEM, "history": history, "user_turn": user_turn})
-        if (getattr(message, "response_metadata", None) or {}).get("finish_reason") == "length":
+        streamer, pieces, metadata = SummaryStreamer(), [], {}
+        for chunk in c.answer_llm.stream({"system": SYSTEM, "history": history, "user_turn": user_turn}):
+            piece = _chunk_text(chunk)
+            if piece:
+                pieces.append(piece)
+                if live and (delta := streamer.feed(piece)):
+                    _emit({"type": "token", "text": delta})
+            metadata.update(getattr(chunk, "response_metadata", None) or {})
+        message = AIMessage(content=_strip_reasoning("".join(pieces)), response_metadata=metadata)
+        if metadata.get("finish_reason") == "length":
             # JsonOutputParser silently accepts partial JSON, so a cut-off answer must be caught here
             raise ValueError("model output truncated (finish_reason=length); raise max_tokens")
         raw = c.answer_parser.invoke(message)
@@ -391,6 +464,43 @@ def generate(state: State):
         logger.exception("Answer generation failed (attempt %s)", attempts)
         raw = None
     return {"raw": raw, "attempts": attempts, "error": error}
+
+
+_THINK = re.compile(r"<think>.*?(?:</think>|$)", re.DOTALL | re.IGNORECASE)
+
+
+def _strip_reasoning(text: str) -> str:
+    """Reasoning models (e.g. Qwen3) may emit <think>...</think> before the JSON."""
+    return _THINK.sub("", text).strip()
+
+
+def _chunk_text(chunk) -> str:
+    content = getattr(chunk, "content", "")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):                           # content blocks
+        return "".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
+    return ""
+
+
+class SummaryStreamer:
+    """Pulls the growing "summary" string out of partially received JSON, so only prose is shown live."""
+
+    def __init__(self):
+        self.buffer, self.sent = "", ""
+
+    def feed(self, text: str) -> str:
+        # remove reasoning but keep trailing spaces: a token can be just " " between two words
+        self.buffer = _THINK.sub("", self.buffer + text).lstrip()
+        try:
+            data = parse_partial_json(self.buffer)
+        except Exception:
+            return ""
+        summary = data.get("summary") if isinstance(data, dict) else None
+        if not isinstance(summary, str) or not summary.startswith(self.sent):
+            return ""
+        delta, self.sent = summary[len(self.sent):], summary
+        return delta
 
 
 def _facts_text(uid: str) -> str:
@@ -412,6 +522,7 @@ def _match_label(cited: str, labels: list[str]) -> str:
     return ""
 
 
+@timed
 def verify(state: State):
     route = state["route"]
     labels = [r["label"] for r in state.get("references", [])]
@@ -450,6 +561,7 @@ DECLINE = (
 TECH_FAIL = "Sorry, I couldn’t put a safe answer together just now. Please try rephrasing your question."
 
 
+@timed
 def render(state: State):
     answer: Answer | None = state.get("answer")
     route = state["route"]
@@ -488,18 +600,26 @@ def render(state: State):
     return {"reply": "\n".join(lines)}
 
 
+@timed
 def remember(state: State):
-    question = state["question"]
+    question, uid = state["question"], state["uid"]
     if not (state["route"].get("has_personal_facts") and FACT_SIGNAL.search(question)):
         return {}
-    try:
-        facts = Facts.model_validate(chains().facts.invoke({"message": question})).facts
-        for fact in facts:
-            fact = fact.strip()
-            if fact and fact.upper() != "NONE":
-                save_fact(state["uid"], fact[:200])
-    except Exception:
-        logger.exception("Fact extraction failed")
+
+    def work():
+        try:
+            facts = Facts.model_validate(chains().facts.invoke({"message": question})).facts
+            for fact in facts:
+                fact = fact.strip()
+                if fact and fact.upper() != "NONE":
+                    save_fact(uid, fact[:200])
+        except Exception:
+            logger.exception("Fact extraction failed")
+
+    if BACKGROUND_FACTS:                    # do not make the user wait for this
+        threading.Thread(target=work, daemon=True).start()
+    else:
+        work()
     return {}
 
 
@@ -553,22 +673,63 @@ def build_graph():
 GRAPH = build_graph()
 
 
-def run_agent(history: list, length: str, uid: str) -> Iterator[str]:
-    """Yield the final rendered reply after one graph execution."""
-    reply = None
-    for update in GRAPH.stream(
+def warm_up():
+    """Load the LLM clients and the embedding model once, at app start (not on the first question)."""
+    try:
+        chains()
+        from rag import embedding_model
+        embedding_model().encode(["warm up"])
+    except Exception:
+        logger.exception("Warm-up failed (the first question will be slower)")
+
+
+def _debug_line(timings: dict) -> str:
+    total = sum(timings.values())
+    return f"\n\n`⏱ {total:.1f}s total: " + ", ".join(f"{k} {v}s" for k, v in timings.items()) + "`"
+
+
+def stream_agent(history: list, length: str, uid: str) -> Iterator[tuple[str, str]]:
+    """Yield ("status", text) while working, ("token", text) for a live preview when safe,
+    and finally ("final", text): the verified reply, which replaces any preview."""
+    final, timings = None, {}
+    for mode, event in GRAPH.stream(
         {"history": history, "length": length, "uid": uid},
-        stream_mode="updates",
+        stream_mode=["custom", "updates"],
     ):
-        for node_update in update.values():
-            if isinstance(node_update, dict) and isinstance(node_update.get("reply"), str):
-                reply = node_update["reply"]
+        if mode == "custom":
+            if isinstance(event, dict) and event.get("type") in {"status", "token"} and isinstance(event.get("text"), str):
+                yield event["type"], event["text"]
+        elif mode == "updates" and isinstance(event, dict):
+            for update in event.values():
+                if not isinstance(update, dict):
+                    continue
+                if isinstance(update.get("reply"), str):
+                    final = update["reply"]
+                if isinstance(update.get("timings"), dict):
+                    timings.update(update["timings"])
+    if final is None:
+        raise RuntimeError("Graph finished without a reply")
+    yield "final", final + (_debug_line(timings) if DEBUG and timings else "")
 
-    if reply is None:
-        raise RuntimeError("Graph stream produced no reply")
-    yield reply
 
+def warm_up():
+    """Load the LLM clients and the embedding model once, at app start (not on the first question)."""
+    try:
+        chains()
+        from rag import embedding_model
+        embedding_model().encode(["warm up"])
+    except Exception:
+        logger.exception("Warm-up failed (the first question will be slower)")
+
+
+def run_agent(history: list, length: str, uid: str) -> str:
+    """Non-streaming helper: returns the verified reply."""
+    final = ""
+    for kind, text in stream_agent(history, length, uid):
+        if kind == "final":
+            final = text
+    return final
 
 def bot(history, length_input, uid):
-    """Return the complete reply for non-streaming callers."""
-    return "".join(run_agent(history, length_input, uid))
+    """Non-streaming: returns the complete verified reply."""
+    return run_agent(history, length_input, uid)

@@ -1,12 +1,27 @@
 import base64
 import logging
 import streamlit as st
-from backend import run_agent
+from backend import stream_agent, warm_up
 from memory import load_msgs, replace_msgs, clear_facts, load_facts, delete_fact
 
 logger = logging.getLogger(__name__)
 
 st.set_page_config(page_title="Health Buddy", page_icon="./logo.png", layout="centered")
+
+
+@st.cache_resource(show_spinner="Starting Health Buddy...")
+def _warm_up():
+    warm_up()          # loads the embedding model once per server, not on the first question
+    return True
+
+
+@st.cache_data
+def _logo_b64():
+    with open("./logo.png", "rb") as f:
+        return base64.b64encode(f.read()).decode()
+
+
+_warm_up()
 st.caption("Not medical advice. This assistant provides general information and does not replace a healthcare professional.")
 
 # ---------- SIDEBAR / STATE ----------
@@ -34,13 +49,25 @@ def commit():
     replace_msgs(uid, st.session_state.messages)
 
 def respond():
+    status, box, text = st.empty(), st.empty(), ""
     try:
-        with st.spinner("Thinking… "):
-            ans = st.write_stream(run_agent(st.session_state.messages, length, uid))
+        for kind, payload in stream_agent(st.session_state.messages, length, uid):
+            if kind == "status":
+                status.caption(f"⏳ {payload}")
+            elif kind == "token":                   # live preview (only for replies that cannot be declined)
+                text += payload
+                box.markdown(text + "▌")
+            else:                                   # "final": the verified reply replaces any preview
+                text = payload
     except Exception:
+        status.empty()
+        box.empty()
         logger.exception("Response generation failed")
         st.error("I couldn't complete that response right now. Please try again.")
         return
+    status.empty()
+    box.markdown(text)
+    ans = text
     st.session_state.messages.append({"role": "assistant", "content": ans})
     commit()
     st.rerun()
@@ -56,7 +83,6 @@ if st.sidebar.button("🗑️ Delete my data"):
     st.session_state.edit_idx = None
     commit()
     clear_facts(uid)
-    st.session_state.deletion_confirmed = True
     st.rerun()
 
 # ---------- CSS ----------
@@ -68,28 +94,13 @@ st.markdown("""
 div.stButton > button { border-radius:20px; padding:8px 18px; background:#1c1f26; color:#e5e7eb;
     border:1px solid rgba(255,255,255,0.1); font-size:14px; font-family:'Times New Roman',Times,serif; }
 div.stButton > button:hover { border-color:rgba(139,92,246,0.6); background:#23262f; }
-.home-page-marker { height:0; }
-.stApp:has(.home-page-marker) [data-testid='stMainBlockContainer'] {
-    padding-top:1rem;
-    padding-bottom:1rem;
-}
-.stApp:has(.home-page-marker) [data-testid='stMain'] .stVerticalBlock { gap:0.65rem; }
-.stApp:has(.home-page-marker) .centered-header { margin-top:0.25rem; margin-bottom:0; }
-.stApp:has(.home-page-marker) .centered-header h1 { font-size:clamp(2.1rem, 5vh, 3.2rem); }
-.stApp:has(.home-page-marker) .centered-header img { height:clamp(44px, 8vh, 65px); width:clamp(44px, 8vh, 65px); }
-.stApp:has(.home-page-marker) [data-testid='stButton'] button { padding:6px 12px; }
-@media (max-height:700px) {
-    .stApp:has(.home-page-marker) [data-testid='stMainBlockContainer'] { padding-top:0.5rem; padding-bottom:0.5rem; }
-    .stApp:has(.home-page-marker) [data-testid='stMain'] .stVerticalBlock { gap:0.35rem; }
-}
 </style>
 """, unsafe_allow_html=True)
 
 is_home = len(st.session_state.messages) == 0
 if is_home:
-    st.markdown("<div class='home-page-marker'></div>", unsafe_allow_html=True)
-    if st.session_state.pop("deletion_confirmed", False):
-        st.success("Your chats and facts were deleted.")
+    st.markdown("<style>[data-testid='stAppViewContainer']{overflow:hidden!important;height:100vh;}</style>",
+                unsafe_allow_html=True)
 
 # ---------- HEADER ----------
 quick_prompt = None
@@ -97,8 +108,7 @@ quick_prompt = None
 if is_home:
     _, col2, _ = st.columns([1, 3, 1])
     with col2:
-        with open("./logo.png", "rb") as f:
-            logo_b64 = base64.b64encode(f.read()).decode()
+        logo_b64 = _logo_b64()
         st.markdown(
             f"<div class='centered-header'><img src='data:image/png;base64,{logo_b64}'><h1>Health Buddy</h1></div>",
             unsafe_allow_html=True)

@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Callable
 from urllib.parse import urlparse
 
 from ddgs import DDGS
+from ddgs.exceptions import DDGSException
 from config import SOURCE_ALLOWLIST
 
 logger = logging.getLogger(__name__)
@@ -25,15 +27,42 @@ def _is_allowed_domain(url: str, allowed_domains: tuple[str, ...]) -> bool:
     )
 
 
+_STOP = {"what", "is", "are", "how", "much", "many", "should", "do", "does", "can", "the", "a", "an", "of", "for",
+         "and", "or", "in", "on", "to", "my", "me", "i", "give", "some", "tell", "about", "please"}
+
+
+def _search_terms(query: str) -> str:
+    """A full sentence plus several site: filters often returns nothing; 3 to 8 keywords work better."""
+    words = [w for w in re.findall(r"[A-Za-z0-9]+", query.lower()) if w not in _STOP]
+    return " ".join(words[:8]) or query.strip()
+
+
+def _text_search(client: Any, search_query: str, max_results: int) -> list[dict]:
+    """Try DuckDuckGo first, then ddgs' automatic engine choice. 'No results' is normal, not an error."""
+    for backend in ("duckduckgo", "auto"):
+        try:
+            hits = client.text(
+                search_query,
+                region="wt-wt",
+                safesearch="moderate",
+                max_results=max_results,
+                backend=backend,
+            )
+            if hits:
+                return list(hits)
+        except DDGSException as exc:
+            logger.info("ddgs backend=%s returned nothing or failed: %s", backend, exc)
+    return []
+
+
 def duckduckgo_medical_fallback(
     query: str,
     max_results: int = 5,
-    timeout_seconds: int = 10,
+    timeout_seconds: int = 6,
 ) -> list[dict[str, str]]:
     """Find possible medical sources on the configured allowlist.
 
-    NCBI domains are searched first. Only if no valid NCBI result is
-    returned does the function broaden to configured health authorities.
+    Domains are searched in tier order; the first tier with a validated hit wins.
     Search snippets are discovery hints, never sufficient medical evidence.
     """
     if not isinstance(query, str) or not query.strip():
@@ -41,25 +70,19 @@ def duckduckgo_medical_fallback(
     if max_results < 1 or timeout_seconds < 1:
         raise ValueError("max_results and timeout_seconds must be positive")
 
-    client = DDGS(timeout=timeout_seconds)
-    for tier_name, domains in SEARCH_DOMAIN_TIERS:
-        try:
+    try:
+        client = DDGS(timeout=timeout_seconds)
+        terms = _search_terms(query)
+
+        for tier_name, domains in SEARCH_DOMAIN_TIERS:
             site_filter = " OR ".join(f"site:{domain}" for domain in domains)
-            search_query = f"{query.strip()} ({site_filter})"
-            hits = client.text(
-                search_query,
-                region="in-en",
-                safesearch="moderate",
-                max_results=max_results,
-                backend="duckduckgo",
-            )
+            hits = _text_search(client, f"{terms} ({site_filter})", max_results)
 
             validated: list[dict[str, str]] = []
-            for hit in hits or []:
+            for hit in hits:
                 url = str(hit.get("href") or hit.get("url") or "").strip()
                 if not url or not _is_allowed_domain(url, domains):
                     continue
-
                 validated.append(
                     {
                         "title": str(hit.get("title", "")),
@@ -69,14 +92,10 @@ def duckduckgo_medical_fallback(
                         "domain_tier": tier_name,
                     }
                 )
-
             if validated:
                 return validated
-        except Exception as exc:
-            if "no results found" in str(exc).casefold():
-                logger.info("DuckDuckGo returned no results for %s tier", tier_name)
-            else:
-                logger.warning("DuckDuckGo %s tier failed: %s", tier_name, exc)
+    except Exception:
+        logger.warning("DuckDuckGo medical fallback failed", exc_info=True)
 
     return []
 
