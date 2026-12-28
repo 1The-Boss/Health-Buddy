@@ -1,4 +1,5 @@
 import sqlite3
+from langchain_core.messages import BaseMessage
 
 db = sqlite3.connect("memory.db", check_same_thread=False)
 db.execute("CREATE TABLE IF NOT EXISTS chats(id INTEGER PRIMARY KEY, user_id TEXT, role TEXT, content TEXT)")
@@ -37,10 +38,22 @@ def load_facts(uid):
     return [r[0] for r in db.execute("SELECT fact FROM facts WHERE user_id=?", (uid,))]
 
 def replace_msgs(uid, msgs):
-    db.execute("DELETE FROM chats WHERE user_id=?", (uid,))
-    db.executemany("INSERT INTO chats(user_id, role, content) VALUES (?,?,?)",
-                   [(uid, m["role"], m["content"]) for m in msgs])
-    db.commit()
+    rows = []
+    for msg in msgs:
+        content = msg["content"]
+        if isinstance(content, BaseMessage):
+            content = content.content
+        if not isinstance(content, str):
+            content = str(content)
+        rows.append((uid, str(msg["role"]), content))
+    try:
+        with db:
+            db.execute("DELETE FROM chats WHERE user_id=?", (uid,))
+            db.executemany("INSERT INTO chats(user_id, role, content) VALUES (?,?,?)", rows)
+    except sqlite3.OperationalError as exc:
+        if "locked" in str(exc).lower():
+            raise RuntimeError("Chat database is locked by another app process. Close duplicate app instances and retry.") from exc
+        raise
 
 def clear_facts(uid):
     db.execute("DELETE FROM facts WHERE user_id=?", (uid,)); db.commit()

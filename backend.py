@@ -15,7 +15,7 @@ import logging
 import os
 import re
 from functools import lru_cache
-from typing import Literal, TypedDict, get_args
+from typing import Iterator, Literal, TypedDict, get_args
 
 from dotenv import load_dotenv
 from langchain_core.messages import AIMessage, HumanMessage
@@ -553,9 +553,22 @@ def build_graph():
 GRAPH = build_graph()
 
 
-def run_agent(history: list, length: str, uid: str) -> str:
-    out = GRAPH.invoke({"history": history, "length": length, "uid": uid})
-    return out["reply"]
+def run_agent(history: list, length: str, uid: str) -> Iterator[str]:
+    """Yield the final rendered reply after one graph execution."""
+    reply = None
+    for update in GRAPH.stream(
+        {"history": history, "length": length, "uid": uid},
+        stream_mode="updates",
+    ):
+        for node_update in update.values():
+            if isinstance(node_update, dict) and isinstance(node_update.get("reply"), str):
+                reply = node_update["reply"]
+
+    if reply is None:
+        raise RuntimeError("Graph stream produced no reply")
+    yield reply
+
 
 def bot(history, length_input, uid):
-    return run_agent(history, length_input, uid)
+    """Return the complete reply for non-streaming callers."""
+    return "".join(run_agent(history, length_input, uid))

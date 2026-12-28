@@ -1,7 +1,7 @@
 import base64
 import logging
 import streamlit as st
-from backend import bot
+from backend import run_agent
 from memory import load_msgs, replace_msgs, clear_facts, load_facts, delete_fact
 
 logger = logging.getLogger(__name__)
@@ -35,8 +35,8 @@ def commit():
 
 def respond():
     try:
-        with st.spinner("Thinking..."):
-            ans = bot(st.session_state.messages, length, uid)
+        with st.spinner("Thinking… "):
+            ans = st.write_stream(run_agent(st.session_state.messages, length, uid))
     except Exception:
         logger.exception("Response generation failed")
         st.error("I couldn't complete that response right now. Please try again.")
